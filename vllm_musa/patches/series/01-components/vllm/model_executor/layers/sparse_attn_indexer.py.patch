@@ -5,14 +5,14 @@ Subject: [PATCH] MUSA: adapt vllm/model_executor/layers/sparse_attn_indexer.py
 
 Musa-Series: 01-components/vllm/model_executor/layers/sparse_attn_indexer.py.patch
 ---
- .../layers/sparse_attn_indexer.py             | 2094 ++++++++++++++++-
- 1 file changed, 2038 insertions(+), 56 deletions(-)
+ .../layers/sparse_attn_indexer.py             | 2071 ++++++++++++++++-
+ 1 file changed, 2015 insertions(+), 56 deletions(-)
 
 diff --git a/vllm/model_executor/layers/sparse_attn_indexer.py b/vllm/model_executor/layers/sparse_attn_indexer.py
-index 935e4c0d2d..db493db2ac 100644
+index 935e4c0d2d..ae7ad93ca5 100644
 --- a/vllm/model_executor/layers/sparse_attn_indexer.py
 +++ b/vllm/model_executor/layers/sparse_attn_indexer.py
-@@ -2,63 +2,1927 @@
+@@ -2,63 +2,1893 @@
  # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
  """Custom Sparse Attention Indexer layers."""
  
@@ -94,6 +94,10 @@ index 935e4c0d2d..db493db2ac 100644
 +from vllm_musa.optimization_contract import (
 +    deepseek_v4_long_prefill_logits_budget_mb,
 +    deepseek_v4_long_prefill_tp_partition_min_seq_len,
++)
++from vllm_musa.optimization_contract.policy import (
++    ExactIndexerMaterializationMode,
++    exact_indexer_materialization_mode,
 +)
 +from vllm.forward_context import get_forward_context
 +from vllm.logger import init_logger
@@ -191,14 +195,6 @@ index 935e4c0d2d..db493db2ac 100644
 +    return os.getenv("VLLM_MUSA_GLM52_INDEXER_TOPK_FUSED", "0") == "1"
 +
 +
-+def _musa_sparse_indexer_glm52_materialized_enabled() -> bool:
-+    return os.getenv("VLLM_MUSA_GLM52_INDEXER_TOPK_MATERIALIZED", "1") == "1"
-+
-+
-+def _musa_sparse_indexer_materialized_prefill_enabled() -> bool:
-+    return True
-+
-+
 +def _musa_sparse_indexer_materialized_prefill_overselect(
 +    topk: int,
 +    total_seq_lens: int,
@@ -211,7 +207,7 @@ index 935e4c0d2d..db493db2ac 100644
 +def _musa_sparse_indexer_materialized_prefill_chunk_rows(
 +    rows: int,
 +    total_seq_lens: int,
-+    is_deepseek_v4: bool = False,
++    mode: ExactIndexerMaterializationMode,
 +    *,
 +    logits_dtype: torch.dtype = torch.bfloat16,
 +) -> int:
@@ -219,7 +215,7 @@ index 935e4c0d2d..db493db2ac 100644
 +    chunk_rows = 512
 +    logits_budget_mb = (
 +        deepseek_v4_long_prefill_logits_budget_mb()
-+        if is_deepseek_v4
++        if mode is ExactIndexerMaterializationMode.DEEPSEEK_V4
 +        else int(envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB)
 +    )
 +    max_logits_elems = (
@@ -558,30 +554,12 @@ index 935e4c0d2d..db493db2ac 100644
 +    decode_metadata,
 +    topk_indices: torch.Tensor,
 +    topk_tokens: int,
-+    head_dim: int,
 +    max_model_len: int,
++    mode: ExactIndexerMaterializationMode,
 +    topk_backend: str = "auto",
 +) -> bool:
-+    is_glm52 = (
-+        q_quant.ndim == 3
-+        and q_quant.shape[1] == 32
-+        and topk_tokens <= 2048
-+    )
-+    is_deepseek_v4 = (
-+        q_quant.ndim == 3
-+        and q_quant.shape[1] == 64
-+        and topk_tokens <= 512
-+    )
 +    if (
-+        not (
-+            (is_glm52 and _musa_sparse_indexer_glm52_materialized_enabled())
-+            or is_deepseek_v4
-+        )
-+        or head_dim != 128
-+        or q_quant.dtype != torch.float8_e4m3fn
-+        or kv_cache.dtype != torch.uint8
-+        or weights.dtype != torch.float32
-+        or kv_cache.ndim != 3
++        mode is ExactIndexerMaterializationMode.DISABLED
 +        or decode_metadata.schedule_metadata is None
 +    ):
 +        return False
@@ -682,18 +660,18 @@ index 935e4c0d2d..db493db2ac 100644
 +    topk_tokens: int,
 +    head_dim: int,
 +    max_model_len: int,
-+    allow_materialized: bool = True,
++    mode: ExactIndexerMaterializationMode,
 +    topk_backend: str = "auto",
 +) -> bool:
-+    if allow_materialized and _musa_try_fill_decode_topk_from_materialized_logits(
++    if _musa_try_fill_decode_topk_from_materialized_logits(
 +        q_quant,
 +        kv_cache,
 +        weights,
 +        decode_metadata,
 +        topk_indices_buffer,
 +        topk_tokens,
-+        head_dim,
 +        max_model_len,
++        mode,
 +        topk_backend,
 +    ):
 +        return True
@@ -810,33 +788,15 @@ index 935e4c0d2d..db493db2ac 100644
 +    chunk,
 +    topk_indices: torch.Tensor,
 +    topk_tokens: int,
-+    head_dim: int,
-+    allow_deepseek_v4: bool = False,
++    mode: ExactIndexerMaterializationMode,
++    *,
++    topk_backend: str = "auto",
 +) -> bool:
-+    is_glm52 = (
-+        q_quant.ndim == 3
-+        and q_quant.shape[1] == 32
-+        and topk_tokens <= 2048
-+    )
-+    is_deepseek_v4 = (
-+        q_quant.ndim == 3
-+        and q_quant.shape[1] == 64
-+        and topk_tokens <= 512
-+    )
-+    implementation_enabled = (
-+        is_glm52 and _musa_sparse_indexer_glm52_materialized_enabled()
-+    ) or (
-+        is_deepseek_v4
-+        and allow_deepseek_v4
-+        and _musa_sparse_indexer_materialized_prefill_enabled()
-+    )
 +    if (
-+        not implementation_enabled
-+        or head_dim != 128
-+        or q_quant.dtype != torch.float8_e4m3fn
-+        or kv_cache.dtype != torch.uint8
-+        or weights.dtype != torch.float32
-+        or kv_cache.ndim != 3
++        mode not in (
++            ExactIndexerMaterializationMode.STANDARD,
++            ExactIndexerMaterializationMode.DEEPSEEK_V4,
++        )
 +        or int(chunk.num_reqs) != 1
 +    ):
 +        return False
@@ -857,7 +817,9 @@ index 935e4c0d2d..db493db2ac 100644
 +    if block_size <= 0:
 +        return False
 +
-+    use_bounded_long_prefill = is_deepseek_v4 and total_seq_lens > 4096
++    use_bounded_long_prefill = (
++        mode is ExactIndexerMaterializationMode.DEEPSEEK_V4 and total_seq_lens > 4096
++    )
 +    paged_block_size = block_size
 +    paged_kv_cache = kv_cache
 +    paged_block_table = chunk.block_table[:1]
@@ -981,9 +943,9 @@ index 935e4c0d2d..db493db2ac 100644
 +    materialized_chunk_rows = _musa_sparse_indexer_materialized_prefill_chunk_rows(
 +        work_rows,
 +        total_seq_lens,
-+        is_deepseek_v4=is_deepseek_v4,
++        mode=mode,
 +    )
-+    if is_deepseek_v4 and total_seq_lens > 4096:
++    if use_bounded_long_prefill:
 +        logger.info_once(
 +            "Using bounded MUSA DeepSeek-V4 materialized indexer prefill "
 +            "for %d compressed keys (%d query rows per logits tile, "
@@ -998,7 +960,7 @@ index 935e4c0d2d..db493db2ac 100644
 +        _musa_sparse_indexer_materialized_prefill_direct_topk_enabled()
 +    )
 +    windows_start_at_zero = (
-+        is_glm52 or use_bounded_long_prefill
++        mode is ExactIndexerMaterializationMode.STANDARD or use_bounded_long_prefill
 +    ) and _musa_indexer_windows_start_at_zero(work_starts, topk)
 +
 +    def _musa_fill_chunk_from_logits(
@@ -1013,7 +975,16 @@ index 935e4c0d2d..db493db2ac 100644
 +        logits = logits[:chunk_rows, :total_seq_lens]
 +        starts = work_starts[row_start:row_end]
 +        ends = work_ends[row_start:row_end]
-+        if is_glm52:
++        if mode is ExactIndexerMaterializationMode.STANDARD:
++            if topk_backend == "deep_select":
++                _musa_select_indexer_topk(
++                    logits,
++                    work_context_lens[row_start:row_end, 0],
++                    work_output[row_start:row_end, :topk],
++                    topk,
++                    topk_backend,
++                )
++                return True
 +            _musa_select_indexer_topk_windows(
 +                logits,
 +                starts,
@@ -1147,7 +1118,7 @@ index 935e4c0d2d..db493db2ac 100644
 +    def _musa_fill_with_vllm_deep_gemm(_vllm_deep_gemm) -> bool:
 +        # The generic provider materializes FP32 logits.
 +        materialized_chunk_rows = _musa_sparse_indexer_materialized_prefill_chunk_rows(
-+            work_rows, total_seq_lens, is_deepseek_v4=is_deepseek_v4,
++            work_rows, total_seq_lens, mode=mode,
 +            logits_dtype=torch.float32,
 +        )
 +        for row_start in range(0, work_rows, materialized_chunk_rows):
@@ -1215,11 +1186,12 @@ index 935e4c0d2d..db493db2ac 100644
 +    topk_indices: torch.Tensor,
 +    topk_tokens: int,
 +    head_dim: int,
-+    allow_deepseek_v4_materialized: bool = False,
++    mode: ExactIndexerMaterializationMode,
++    *,
++    topk_backend: str = "auto",
 +) -> bool:
 +    if (
-+        q_quant.ndim == 3
-+        and q_quant.shape[1] == 32
++        mode is ExactIndexerMaterializationMode.STANDARD
 +        and _musa_try_fill_prefill_topk_from_materialized_logits(
 +            q_quant,
 +            kv_cache,
@@ -1227,7 +1199,8 @@ index 935e4c0d2d..db493db2ac 100644
 +            chunk,
 +            topk_indices,
 +            topk_tokens,
-+            head_dim,
++            mode,
++            topk_backend=topk_backend,
 +        )
 +    ):
 +        return True
@@ -1265,18 +1238,8 @@ index 935e4c0d2d..db493db2ac 100644
 +        )
 +        return True
 +
-+    is_deepseek_v4 = (
-+        head_dim == 128
-+        and q_quant.ndim == 3
-+        and q_quant.shape[1] == 64
-+        and topk_tokens <= 512
-+        and q_quant.dtype == torch.float8_e4m3fn
-+        and kv_cache.dtype == torch.uint8
-+        and weights.dtype == torch.float32
-+    )
 +    if (
-+        is_deepseek_v4
-+        and allow_deepseek_v4_materialized
++        mode is ExactIndexerMaterializationMode.DEEPSEEK_V4
 +        and int(chunk.total_seq_lens) > 4096
 +        and _musa_try_fill_prefill_topk_from_materialized_logits(
 +            q_quant,
@@ -1285,8 +1248,7 @@ index 935e4c0d2d..db493db2ac 100644
 +            chunk,
 +            topk_indices,
 +            topk_tokens,
-+            head_dim,
-+            allow_deepseek_v4=True,
++            mode,
 +        )
 +    ):
 +        return True
@@ -1316,8 +1278,7 @@ index 935e4c0d2d..db493db2ac 100644
 +        chunk,
 +        topk_indices[:rows, :topk],
 +        topk,
-+        head_dim,
-+        allow_deepseek_v4_materialized,
++        mode,
 +    ):
 +        return True
 +
@@ -1741,6 +1702,7 @@ index 935e4c0d2d..db493db2ac 100644
 +    max_model_len: int,
 +    topk_indices_buffer: torch.Tensor,
 +    use_fp4_cache: bool,
++    mode: ExactIndexerMaterializationMode,
 +    topk_backend: str = "auto",
 +) -> torch.Tensor:
 +    # Avoid logger calls in fallback forward paths; these functions may be
@@ -1770,6 +1732,7 @@ index 935e4c0d2d..db493db2ac 100644
 +            topk_tokens,
 +            head_dim,
 +            max_model_len,
++            mode,
 +            topk_backend=topk_backend,
 +        ):
 +            raise RuntimeError(
@@ -1847,7 +1810,7 @@ index 935e4c0d2d..db493db2ac 100644
 +    max_model_len: int,
 +    topk_indices_buffer: torch.Tensor,
 +    use_fp4_cache: bool,
-+    use_musa_materialized_prefill: bool = False,
++    mode: ExactIndexerMaterializationMode,
 +    topk_backend: str = "auto",
 +) -> torch.Tensor:
 +    if _musa_try_fill_all_sparse_indexer_indices(
@@ -1870,6 +1833,7 @@ index 935e4c0d2d..db493db2ac 100644
 +            max_model_len,
 +            topk_indices_buffer,
 +            use_fp4_cache,
++            mode,
 +            topk_backend,
 +        )
 +
@@ -1921,7 +1885,8 @@ index 935e4c0d2d..db493db2ac 100644
 +                topk_indices_buffer[token_start:token_end, :topk_tokens],
 +                topk_tokens,
 +                head_dim,
-+                use_musa_materialized_prefill,
++                mode,
++                topk_backend=topk_backend,
 +            ):
 +                continue
 +            sub_chunks = _musa_split_prefill_chunk_per_request(chunk)
@@ -1971,6 +1936,7 @@ index 935e4c0d2d..db493db2ac 100644
 +            topk_tokens,
 +            head_dim,
 +            max_model_len,
++            mode,
 +            topk_backend=topk_backend,
 +        ):
 +            if q_deq is None:
@@ -1993,7 +1959,7 @@ index 935e4c0d2d..db493db2ac 100644
  
  # MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
  MXFP4_BLOCK_SIZE = 32
-@@ -251,7 +2115,7 @@ def fused_indexer_q_rope_quant(
+@@ -251,7 +2081,7 @@ def fused_indexer_q_rope_quant(
      head_scale: float,
      is_neox: bool,
  ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2002,7 +1968,23 @@ index 935e4c0d2d..db493db2ac 100644
      assert q.dtype == torch.bfloat16
      assert q.shape[-1] == 128
      assert cos_sin_cache.shape[-1] == 64
-@@ -564,6 +2428,42 @@ def sparse_attn_indexer(
+@@ -425,6 +2255,7 @@ def sparse_attn_indexer(
+     candidate_block_size: int = 0,
+     candidate_write: bool = False,
+     topk_backend: str = "auto",
++    materialized_mode: str = ExactIndexerMaterializationMode.DISABLED.value,
+ ) -> torch.Tensor:
+     # careful! this will be None in dummy run
+     forward_context = get_forward_context()
+@@ -494,6 +2325,7 @@ def sparse_attn_indexer(
+             candidate_blocks=candidate_blocks,
+             candidate_block_size=candidate_block_size,
+             candidate_write=candidate_write,
++            materialized_mode=materialized_mode,
+         )
+     attn_metadata_narrowed = attn_metadata[k_cache_prefix]
+     assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
+@@ -564,6 +2396,43 @@ def sparse_attn_indexer(
      # fill.
      if not skip_topk_buffer_clear:
          topk_indices_buffer[: hidden_states.shape[0]] = -1
@@ -2040,21 +2022,30 @@ index 935e4c0d2d..db493db2ac 100644
 +            max_model_len,
 +            topk_indices_buffer,
 +            use_fp4_cache,
++            ExactIndexerMaterializationMode(materialized_mode),
 +            topk_backend=topk_backend,
 +        )
      if has_prefill:
          prefill_metadata = attn_metadata_narrowed.prefill
          assert prefill_metadata is not None
-@@ -969,6 +2869,8 @@ class SparseAttnIndexer(CustomOp):
+@@ -927,6 +2796,7 @@ def sparse_attn_indexer_fake(
+     candidate_block_size: int = 0,
+     candidate_write: bool = False,
+     topk_backend: str = "auto",
++    materialized_mode: str = ExactIndexerMaterializationMode.DISABLED.value,
+ ) -> torch.Tensor:
+     return topk_indices_buffer
+ 
+@@ -969,6 +2839,8 @@ class SparseAttnIndexer(CustomOp):
          candidate_blocks: torch.Tensor | None = None,
          candidate_block_size: int = 0,
          candidate_write: bool = False,
 +        use_musa_native_indexer: bool = False,
-+        use_musa_materialized_prefill: bool = False,
++        materialized_mode: ExactIndexerMaterializationMode | None = None,
      ):
          super().__init__()
          self.k_cache = k_cache
-@@ -997,9 +2899,11 @@ class SparseAttnIndexer(CustomOp):
+@@ -997,9 +2869,17 @@ class SparseAttnIndexer(CustomOp):
          self._parallel_config = parallel_config
          self.dcp_world_size = parallel_config.decode_context_parallel_size
          self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
@@ -2063,11 +2054,17 @@ index 935e4c0d2d..db493db2ac 100644
          self._cp_kv_cache_interleave_size: int | None = None
 +        self.use_pcp = parallel_config.prefill_context_parallel_size > 1
 +        self.use_musa_native_indexer = use_musa_native_indexer
-+        self.use_musa_materialized_prefill = use_musa_materialized_prefill
++        if materialized_mode is None:
++            materialized_mode = (
++                exact_indexer_materialization_mode(vllm_config)
++                if current_platform.is_musa()
++                else ExactIndexerMaterializationMode.DISABLED
++            )
++        self.exact_indexer_materialization_mode = materialized_mode
          if current_platform.is_cuda() and not has_deep_gemm():
              raise RuntimeError(
                  "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
-@@ -1049,7 +2953,18 @@ class SparseAttnIndexer(CustomOp):
+@@ -1049,7 +2929,18 @@ class SparseAttnIndexer(CustomOp):
          k: torch.Tensor | None,
          weights: torch.Tensor,
      ):
@@ -2087,7 +2084,7 @@ index 935e4c0d2d..db493db2ac 100644
              return self.forward_cuda(hidden_states, q_quant, k, weights)
          elif current_platform.is_rocm():
              if self.use_pcp and self.dcp_world_size > 1:
-@@ -1059,6 +2974,73 @@ class SparseAttnIndexer(CustomOp):
+@@ -1059,6 +2950,73 @@ class SparseAttnIndexer(CustomOp):
              return self.forward_hip(hidden_states, q_quant, k, weights)
          elif current_platform.is_cpu():
              return self.forward_cpu(hidden_states, q_quant, k, weights)
@@ -2153,7 +2150,7 @@ index 935e4c0d2d..db493db2ac 100644
 +                    self.max_model_len,
 +                    self.topk_indices_buffer,
 +                    self.use_fp4_cache,
-+                    self.use_musa_materialized_prefill,
++                    self.exact_indexer_materialization_mode,
 +                    self.topk_backend,
 +                )
 +            except NotImplementedError:
@@ -2161,3 +2158,11 @@ index 935e4c0d2d..db493db2ac 100644
          else:
              raise NotImplementedError(
                  "SparseAttnIndexer native forward is only implemented for "
+@@ -1106,6 +3064,7 @@ class SparseAttnIndexer(CustomOp):
+             candidate_block_size=self.candidate_block_size,
+             candidate_write=self.candidate_write,
+             topk_backend=self.topk_backend,
++            materialized_mode=self.exact_indexer_materialization_mode.value,
+         )
+ 
+     def forward_xpu(

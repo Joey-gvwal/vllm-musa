@@ -7,6 +7,10 @@ from vllm_musa.optimization_contract import (
     resolve_glm_contract,
     resolve_optimization_contract,
 )
+from vllm_musa.optimization_contract.policy import (
+    ExactIndexerMaterializationMode,
+    exact_indexer_materialization_mode,
+)
 
 
 def _config(
@@ -85,6 +89,20 @@ def test_glm_mate_sparse_prefill_requires_full_signature(override) -> None:
 def test_glm_shared_expert_overlap_requires_bfloat16_fp8(override, expected) -> None:
     contract = resolve_optimization_contract(_config(**override))
     assert contract.prefers(OptimizationFeature.GLM5_SHARED_EXPERT_OVERLAP) is expected
+
+
+@pytest.mark.parametrize(
+    "override,expected",
+    [
+        ({}, ExactIndexerMaterializationMode.STANDARD),
+        (
+            {"architecture": "Qwen3ForCausalLM", "model_type": "qwen3"},
+            ExactIndexerMaterializationMode.DISABLED,
+        ),
+    ],
+)
+def test_exact_indexer_materialization_mode(override, expected):
+    assert exact_indexer_materialization_mode(_config(**override)) is expected
 
 
 def test_non_glm_contract_fails_closed() -> None:
