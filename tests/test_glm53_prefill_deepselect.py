@@ -79,8 +79,16 @@ def test_prefill_and_mixed_forward_backend_to_correct_rows(decode_rows):
         decode.assert_not_called()
 
 
-@pytest.mark.parametrize("backend", ["auto", "deep_select"])
-def test_prefill_routes_current_tile(backend):
+@pytest.mark.parametrize(
+    ("mode", "backend", "uses_deep_select"),
+    [
+        (ExactIndexerMaterializationMode.STANDARD, "auto", False),
+        (ExactIndexerMaterializationMode.STANDARD, "deep_select", True),
+        (ExactIndexerMaterializationMode.DEEPSEEK_V4, "auto", False),
+        (ExactIndexerMaterializationMode.DEEPSEEK_V4, "deep_select", False),
+    ],
+)
+def test_prefill_routes_current_tile(mode, backend, uses_deep_select):
     import numpy as np
 
     root = Path(__file__).resolve().parents[1]
@@ -96,7 +104,7 @@ def test_prefill_routes_current_tile(backend):
     output = np.full((3, 2), -1, dtype=np.int32)
     namespace = dict(
         torch=SimpleNamespace(Tensor=np.ndarray),
-        mode=ExactIndexerMaterializationMode.STANDARD,
+        mode=mode,
         ExactIndexerMaterializationMode=ExactIndexerMaterializationMode,
         total_seq_lens=8,
         topk=2,
@@ -111,13 +119,11 @@ def test_prefill_routes_current_tile(backend):
     )
     exec(compile(ast.Module([node], []), str(source), "exec"), namespace)
     assert namespace[node.name](np.zeros((2, 8)), 1, 3)
-    selected, fallback = (
-        (prefix, window) if backend == "deep_select" else (window, prefix)
-    )
+    selected, fallback = (prefix, window) if uses_deep_select else (window, prefix)
     selected.assert_called_once()
     fallback.assert_not_called()
     args = selected.call_args.args
-    if backend == "deep_select":
+    if uses_deep_select:
         _, lengths, result, topk, selected_backend = args
         assert selected_backend == backend
     else:
@@ -181,6 +187,58 @@ def test_decode_only_short_prefill_falls_back_to_native():
     chunk.total_seq_lens = 4097
     assert not route(*args)
     native.assert_called_once()
+
+
+@pytest.mark.parametrize("seq_len", [1024, 4096, 8192])
+@pytest.mark.parametrize("backend", ["auto", "deep_select"])
+def test_deepseek_v4_prefill_unifies_on_materialized_path(seq_len, backend):
+    import numpy as np
+
+    source = Path(__file__).resolve().parents[1] / (
+        "third_party/vllm/vllm/model_executor/layers/sparse_attn_indexer.py"
+    )
+    node = next(
+        item
+        for item in ast.parse(source.read_text()).body
+        if getattr(item, "name", None)
+        == "_musa_try_fill_prefill_topk_from_indexer_cache_native"
+    )
+    materialized, native = Mock(return_value=True), Mock()
+    namespace = dict(
+        torch=SimpleNamespace(
+            Tensor=np.ndarray, float8_e4m3fn=np.int8, uint8=np.uint8, float32=np.float32
+        ),
+        ExactIndexerMaterializationMode=ExactIndexerMaterializationMode,
+        _musa_try_fill_prefill_topk_from_materialized_logits=materialized,
+        _musa_sparse_indexer_glm52_fused_enabled=lambda: False,
+        _musa_sparse_indexer_native_decode_enabled=lambda: True,
+        _musa_custom_ops=SimpleNamespace(deepseek_v4_indexer_topk_prefill=native),
+    )
+    exec(compile(ast.Module([node], []), str(source), "exec"), namespace)
+    offsets = MagicMock()
+    offsets.numel.return_value = 1
+    chunk = SimpleNamespace(
+        total_seq_lens=seq_len,
+        cu_seqlen_ks=offsets,
+        cu_seqlen_ke=offsets,
+        block_table=None,
+        cu_seq_lens=None,
+        token_to_seq=None,
+    )
+    route = namespace[node.name]
+    assert route(
+        np.empty((1, 64, 128), dtype=np.int8),
+        np.empty((1, 64, 132), dtype=np.uint8),
+        np.empty((1, 64), dtype=np.float32),
+        chunk,
+        np.empty((1, 512), dtype=np.int32),
+        512,
+        128,
+        ExactIndexerMaterializationMode.DEEPSEEK_V4,
+        topk_backend=backend,
+    )
+    materialized.assert_called_once()
+    native.assert_not_called()
 
 
 @pytest.mark.parametrize(
