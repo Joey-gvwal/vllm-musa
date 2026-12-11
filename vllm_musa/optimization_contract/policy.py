@@ -151,10 +151,11 @@ def deepseek_v4_prefill_score_deepgemm_enabled() -> bool:
 def deepseek_v41_indexer_context_threshold(vllm_config: Any) -> int:
     """Return the V2 cutoff, or zero to retain unspecialized candidate routing."""
     config = vllm_config.model_config.hf_text_config
+    spec = vllm_config.speculative_config
     if (
         getattr(config, "model_type", None) != "deepseek_v41"
         or getattr(config, "candidate_topk_blocks", 0) <= 0
-        or vllm_config.speculative_config is not None
+        or (spec is not None and getattr(spec, "method", None) != "dspark")
         or not vllm_config.use_v2_model_runner
         or vllm_config.parallel_config.use_ubatching
         or vllm_config.parallel_config.data_parallel_size != 1

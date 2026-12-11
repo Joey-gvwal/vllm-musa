@@ -1,15 +1,15 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: musa <musa@local>
-Date: Sat, 10 Oct 2026 03:42:53 +0000
+Date: Fri, 11 Dec 2026 14:01:33 +0800
 Subject: [PATCH] MUSA: adapt vllm/v1/worker/gpu/cudagraph_utils.py
 
 Musa-Series: 00-foundation/vllm/v1/worker/gpu/cudagraph_utils.py.patch
 ---
- vllm/v1/worker/gpu/cudagraph_utils.py | 21 ++++++++++++++++++++-
- 1 file changed, 20 insertions(+), 1 deletion(-)
+ vllm/v1/worker/gpu/cudagraph_utils.py | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
 
 diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
-index 73be62319a..92c4a83886 100644
+index 73be62319a..44ee0d76a2 100644
 --- a/vllm/v1/worker/gpu/cudagraph_utils.py
 +++ b/vllm/v1/worker/gpu/cudagraph_utils.py
 @@ -78,6 +78,7 @@ class BatchExecutionDescriptor:
@@ -20,12 +20,15 @@ index 73be62319a..92c4a83886 100644
  
  
  def make_cudagraph_stats(
-@@ -161,6 +162,15 @@ class CudaGraphManager:
+@@ -161,6 +162,18 @@ class CudaGraphManager:
          self.cudagraph_mode = cudagraph_mode
          self.decode_query_len = decode_query_len
          self.varlen_decode = varlen_decode
 +        self.sparse_indexer_context_threshold = 0
-+        if current_platform.is_out_of_tree() and current_platform.is_musa():
++        if (
++            isinstance(self, ModelCudaGraphManager)
++            and current_platform.device_type == "musa"
++        ):
 +            from vllm_musa.optimization_contract.policy import (
 +                sparse_indexer_context_threshold,
 +            )
@@ -36,7 +39,7 @@ index 73be62319a..92c4a83886 100644
          # DBO supports FULL CUDA graphs only.
          self.ubatch_runner = ubatch_runner
  
-@@ -369,6 +379,11 @@ class CudaGraphManager:
+@@ -369,6 +382,11 @@ class CudaGraphManager:
                      descs_by_mode[mixed_mode].append(ubatch_desc)
  
          for mode, descs in descs_by_mode.items():
@@ -48,7 +51,7 @@ index 73be62319a..92c4a83886 100644
              descs.sort(key=lambda d: d.num_tokens, reverse=True)
              self._capture_descs[mode] = descs
  
-@@ -733,11 +748,15 @@ class ModelCudaGraphManager(CudaGraphManager):
+@@ -733,11 +751,15 @@ class ModelCudaGraphManager(CudaGraphManager):
  
              def forward_fn(cg_mode: CUDAGraphMode) -> None:
                  batch_descriptor = None

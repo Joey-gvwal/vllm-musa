@@ -297,7 +297,7 @@ def test_v41_fold_is_off_under_batch_invariance(monkeypatch) -> None:
         {"n_routed_experts": 256},
         {"num_experts_per_tok": 8},
         {"moe_intermediate_size": 2048},
-        {"expert_dtype": "fp4"},
+        {"expert_dtype": "int8"},
         {"swiglu_limit": None},
         {
             "quantization_config": {
@@ -399,3 +399,23 @@ def test_v41_w4afp8_dspark_resolves_named_profile() -> None:
     assert not contract.supports(CAR_GUARD)
     assert contract.prefers(W4AFP8_OVERLAP)
     assert contract.prefers(BLOCK128)
+
+
+@pytest.mark.parametrize("speculative_method", [None, "dspark"])
+@pytest.mark.parametrize("use_ep", [False, True])
+def test_native_mxfp4_dense_and_overlap(speculative_method, use_ep):
+    config = _v41_flash_config(
+        speculative_method=speculative_method, expert_dtype="fp4"
+    )
+    config.parallel_config.enable_expert_parallel = use_ep
+    contract = resolve_optimization_contract(config)
+    assert contract.prefers(OptimizationFeature.DEEPSEEK_V41_DENSE_FP8_BLOCK128)
+    assert (
+        contract.prefers(OptimizationFeature.DEEPSEEK_V41_MXFP4_SHARED_EXPERT_OVERLAP)
+        == use_ep
+    )
+    assert not contract.prefers(
+        OptimizationFeature.DEEPSEEK_V41_W4AFP8_SHARED_EXPERT_OVERLAP
+    )
+    assert not contract.supports(FOLD)
+    assert "mxfp4" in contract.profile
