@@ -25,11 +25,12 @@ def _initialize_ragged_indices(
     act_scales_ptr,
     inter_scales_ptr,
     ROWS: tl.constexpr,
+    ALIGNMENT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = rows < ROWS
-    tl.store(indices_ptr + rows, tl.where(rows % 128 == 0, 0, -1), mask)
+    tl.store(indices_ptr + rows, tl.where(rows % ALIGNMENT == 0, 0, -1), mask)
     tl.store(act_scales_ptr + rows, 1.0, mask)
     tl.store(inter_scales_ptr + rows, 1.0, mask)
 
@@ -441,14 +442,18 @@ def _scratch_specs(
     hidden,
     intermediate,
     capacity,
+    *,
+    fp4: bool = False,
 ):
-    gateup_group128 = _use_group128(capacity, hidden)
-    down_group128 = _use_group128(capacity, intermediate)
+    gateup_group128 = _use_group128(capacity, hidden) and not fp4
+    down_group128 = _use_group128(capacity, intermediate) and not fp4
     routes = tokens * topk
     if capacity:
         rows = experts * capacity
     else:
-        rows = triton.cdiv(routes + min(experts, routes) * 127, 128) * 128
+        alignment = 256 if fp4 else 128
+        upper = routes + min(experts, routes) * (alignment - 1)
+        rows = triton.cdiv(upper, alignment) * alignment
     fp8 = torch.float8_e4m3fn
     specs = [
         ((routes,), torch.int32),
@@ -489,11 +494,15 @@ def _scratch_views(specs, storage=None, *, device=None):
     return views
 
 
-def _masked_workspace(manager, device, experts, topk, hidden, intermediate):
+def _masked_workspace(
+    manager, device, experts, topk, hidden, intermediate, *, fp4=False
+):
     def allocate():
         max_routes = _max_masked_routes(experts)
         max_tokens = triton.cdiv(max_routes, topk)
         capacity = _masked_capacity(max_routes, experts)
+        if fp4:
+            capacity = triton.cdiv(capacity, 256) * 256
         specs = _scratch_specs(
             max_tokens,
             topk,
@@ -501,6 +510,7 @@ def _masked_workspace(manager, device, experts, topk, hidden, intermediate):
             hidden,
             intermediate,
             capacity,
+            fp4=fp4,
         )
         # Ensure route-indexed buffers cover max_routes exactly.
         specs[0] = ((max_routes,), torch.int32)
@@ -531,6 +541,7 @@ def _masked_workspace(manager, device, experts, topk, hidden, intermediate):
 
     key = (
         w4afp8_moe,
+        fp4,
         device,
         experts,
         topk,
@@ -551,8 +562,11 @@ def w4afp8_moe(
     expert_map: torch.Tensor | None = None,
     *,
     swiglu_limit: float | None = None,
+    fp4: bool = False,
+    gateup_epilogue: torch.Tensor | None = None,
+    down_epilogue: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Execute routed W4AFP8 experts without expanding packed INT4 weights."""
+    """Run MATE routed experts with packed S4 or E2M1 weights."""
     if hidden_states.ndim != 2 or gateup_weight.ndim != 3:
         raise ValueError("W4AFP8 expects hidden states [T,H] and weights [E,N,K/2]")
     tokens, hidden = hidden_states.shape
@@ -574,28 +588,46 @@ def w4afp8_moe(
     ):
         raise ValueError("W4AFP8 expert map must be a one-dimensional integer tensor")
     topk = topk_ids.shape[1]
+    group_size = 32 if fp4 else 128
     if (
         experts == 0
         or hidden == 0
         or intermediate == 0
         or doubled_intermediate % 2
         or hidden != packed_hidden * 2
-        or hidden % 128
-        or intermediate % 128
+        or hidden % group_size
+        or intermediate % group_size
     ):
-        raise ValueError("W4AFP8 requires packed INT4 K/2 and group128 dimensions")
+        raise ValueError(
+            f"Expected packed K/2 weights and group{group_size} dimensions"
+        )
     if hidden_states.dtype != torch.bfloat16:
         raise ValueError("MUSA W4AFP8 currently requires BF16 hidden states")
-    if gateup_weight.dtype != torch.int8 or down_weight.dtype != torch.int8:
-        raise ValueError("W4AFP8 weights must be signed INT4 packed into INT8")
     if down_weight.shape != (experts, hidden, intermediate // 2):
-        raise ValueError("W4AFP8 Down weight shape does not match GateUp")
-    for scale, expected in (
-        (gateup_scale, (experts, doubled_intermediate, hidden // 128)),
-        (down_scale, (experts, hidden, intermediate // 128)),
-    ):
-        if scale.shape != expected or scale.dtype != torch.bfloat16:
-            raise ValueError("W4AFP8 weight scales must be BF16 [E,N,K/128]")
+        raise ValueError("Down weight shape does not match GateUp")
+    if fp4:
+        if gateup_epilogue is None or down_epilogue is None:
+            raise ValueError("MXFP4 requires gateup/down epilogue scales")
+        for weight in (gateup_weight, down_weight):
+            if weight.dtype not in (torch.int8, torch.uint8):
+                raise ValueError("MXFP4 weights must be packed E2M1 in INT8/UINT8")
+        for residual, epilogue, n, k in (
+            (gateup_scale, gateup_epilogue, doubled_intermediate, hidden),
+            (down_scale, down_epilogue, hidden, intermediate),
+        ):
+            if residual.shape != (experts, n, k // 32) or residual.dtype != torch.uint8:
+                raise ValueError("MXFP4 residual scales must be UINT8 [E,N,K/32]")
+            if epilogue.shape != (experts, n) or epilogue.dtype != torch.float32:
+                raise ValueError("MXFP4 epilogue scales must be FP32 [E,N]")
+    else:
+        if gateup_weight.dtype != torch.int8 or down_weight.dtype != torch.int8:
+            raise ValueError("W4AFP8 weights must be signed INT4 packed into INT8")
+        for scale, expected in (
+            (gateup_scale, (experts, doubled_intermediate, hidden // 128)),
+            (down_scale, (experts, hidden, intermediate // 128)),
+        ):
+            if scale.shape != expected or scale.dtype != torch.bfloat16:
+                raise ValueError("W4AFP8 weight scales must be BF16 [E,N,K/128]")
     if tokens == 0:
         return torch.empty_like(hidden_states)
     import mate.gemm
@@ -609,6 +641,9 @@ def w4afp8_moe(
     routes = tokens * topk
     expect_tokens = triton.cdiv(routes, experts)
     masked_capacity = _masked_capacity(routes, experts)
+    if fp4 and masked_capacity:
+        masked_capacity = triton.cdiv(masked_capacity, 256) * 256
+    alignment = 256 if fp4 else 128
     masked = masked_capacity != 0
     capacity = masked_capacity if masked else 128
     hidden_k_blocks = hidden // 128
@@ -626,6 +661,7 @@ def w4afp8_moe(
             topk,
             hidden,
             intermediate,
+            fp4=fp4,
         )
     specs = _scratch_specs(
         tokens,
@@ -634,6 +670,7 @@ def w4afp8_moe(
         hidden,
         intermediate,
         capacity if masked else 0,
+        fp4=fp4,
     )
     if not masked and manager is not None:
         allocated = manager.get_simultaneous(*specs)
@@ -734,10 +771,14 @@ def w4afp8_moe(
             activation_scales_storage,
             intermediate_scales_storage,
             rows,
+            alignment,
             256,
         )
         torch.cumsum(
-            ((counts + 127) // 128) * 128, dim=0, dtype=torch.int32, out=offsets[1:]
+            ((counts + alignment - 1) // alignment) * alignment,
+            dim=0,
+            dtype=torch.int32,
+            out=offsets[1:],
         )
         row_quant_block = min(8192, triton.next_power_of_2(hidden))
         _quantize_tokens_per_row[(tokens,)](
@@ -779,35 +820,45 @@ def w4afp8_moe(
         weight_scales: torch.Tensor,
         output: torch.Tensor,
         use_group128: bool,
+        epilogue: torch.Tensor | None = None,
     ) -> None:
+        if fp4:
+            b_scales = (weight_scales, epilogue)
+            mixed_dtype = mate.gemm.GemmMixedDType.FP4FP8
+            backend = "mubin"
+            a_recipe = (1, -1)
+            b_recipe = (1, 32)
+        else:
+            b_scales = weight_scales
+            mixed_dtype = mate.gemm.GemmMixedDType.S4FP8
+            backend = "mutlass" if masked else "mubin"
+            a_recipe = (1, 128) if use_group128 else (1, -1)
+            b_recipe = (1, 128)
         if masked:
             mate.gemm.masked_moe_gemm_mixed_dtype(
-                (
-                    activation.view(experts, capacity, -1),
-                    scales,
-                ),
-                (weight, weight_scales),
+                (activation.view(experts, capacity, -1), scales),
+                (weight, b_scales),
                 counts,
                 output.view(experts, capacity, -1),
                 expect_tokens=expect_tokens,
                 enable_overlap=False,
                 signal=None,
-                mixed_dtype=mate.gemm.GemmMixedDType.S4FP8,
-                backend="mutlass",
-                a_quant_recipe=(1, 128) if use_group128 else (1, -1),
-                b_quant_recipe=(1, 128),
+                mixed_dtype=mixed_dtype,
+                backend=backend,
+                a_quant_recipe=a_recipe,
+                b_quant_recipe=b_recipe,
             )
         else:
             mate.gemm.ragged_moe_gemm_mixed_dtype(
                 (activation, scales),
-                (weight, weight_scales),
+                (weight, b_scales),
                 indices,
                 output,
-                alignment_m=128,
-                mixed_dtype=mate.gemm.GemmMixedDType.S4FP8,
+                alignment_m=alignment,
+                mixed_dtype=mixed_dtype,
                 backend="mubin",
-                a_quant_recipe=(1, -1),
-                b_quant_recipe=(1, 128),
+                a_quant_recipe=a_recipe,
+                b_quant_recipe=b_recipe,
             )
 
     gemm(
@@ -817,6 +868,7 @@ def w4afp8_moe(
         gateup_scale,
         gateup,
         gateup_group128,
+        epilogue=gateup_epilogue,
     )
     if down_group128:
         swiglu_groups = min(4, intermediate_k_blocks)
@@ -852,6 +904,7 @@ def w4afp8_moe(
         down_scale,
         expert_output,
         down_group128,
+        epilogue=down_epilogue,
     )
     output = torch.empty_like(hidden_states, memory_format=torch.contiguous_format)
     _combine_expert_rows[(tokens, triton.cdiv(hidden, 256))](
@@ -868,3 +921,34 @@ def w4afp8_moe(
         256,
     )
     return output
+
+
+def mxfp4_moe(
+    hidden_states: torch.Tensor,
+    gateup_weight: torch.Tensor,
+    down_weight: torch.Tensor,
+    gateup_residual: torch.Tensor,
+    gateup_epilogue: torch.Tensor,
+    down_residual: torch.Tensor,
+    down_epilogue: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor | None = None,
+    *,
+    swiglu_limit: float | None = None,
+) -> torch.Tensor:
+    """Execute routed MXFP4 (E2M1) experts through MATE FP4FP8."""
+    return w4afp8_moe(
+        hidden_states,
+        gateup_weight,
+        down_weight,
+        gateup_residual,
+        down_residual,
+        topk_weights,
+        topk_ids,
+        expert_map,
+        swiglu_limit=swiglu_limit,
+        fp4=True,
+        gateup_epilogue=gateup_epilogue,
+        down_epilogue=down_epilogue,
+    )

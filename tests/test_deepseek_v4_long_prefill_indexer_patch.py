@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PATCH = (
@@ -94,3 +97,28 @@ def test_long_prefill_logits_budget_is_exported() -> None:
     assert "def deepseek_v4_long_prefill_tp_partition_min_seq_len() -> int:" in policy
     assert "deepseek_v4_long_prefill_logits_budget_mb" in init
     assert "deepseek_v4_long_prefill_tp_partition_min_seq_len" in init
+
+
+def test_padded_physical_blocks_decline_page64_view() -> None:
+    torch = pytest.importorskip("torch")
+    indexer = pytest.importorskip("vllm.model_executor.layers.sparse_attn_indexer")
+    if not hasattr(indexer, "_musa_try_fill_prefill_topk_from_materialized_logits"):
+        pytest.skip("requires the patched vLLM indexer")
+
+    cache = torch.empty(2, 160, 132, dtype=torch.uint8)[:, :128]
+    chunk = SimpleNamespace(
+        num_reqs=1,
+        total_seq_lens=129,
+        cu_seqlen_ks=torch.zeros(1),
+        block_table=torch.tensor([[0, 1]], dtype=torch.int32),
+    )
+    used = indexer._musa_try_fill_prefill_topk_from_materialized_logits(
+        torch.empty(1, 64, 128),
+        cache,
+        torch.empty(1, 64),
+        chunk,
+        torch.empty(1, 512, dtype=torch.int32),
+        512,
+        indexer.ExactIndexerMaterializationMode.DEEPSEEK_V4,
+    )
+    assert not used
