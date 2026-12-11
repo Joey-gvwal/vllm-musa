@@ -1,0 +1,135 @@
+"""Routed MATE FP4FP8 parity, including experts with partially filled M256 tiles."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+import torch
+
+pytestmark = pytest.mark.skipif(
+    getattr(torch.version, "musa", None) is None, reason="requires MUSA"
+)
+
+
+def _weights():
+    # Set the path to exercise the exact DSV4.1 projections. The default
+    # synthetic case uses the same packed nibbles and per-row group32 scales.
+    model = os.getenv("DSV41_MXFP4_CHECKPOINT")
+    tensors = []
+    if model:
+        from safetensors import safe_open
+
+        with safe_open(
+            Path(model) / "model-00003-of-00048.safetensors", framework="pt"
+        ) as shard:
+            for proj in ("w1", "w3", "w2"):
+                keys = [f"layers.0.ffn.experts.{e}.{proj}" for e in range(2)]
+                tensors.append(
+                    tuple(
+                        torch.stack(
+                            [
+                                shard.get_tensor(f"{k}.{suffix}").view(dtype)
+                                for k in keys
+                            ]
+                        )
+                        for suffix, dtype in (
+                            ("weight", torch.int8),
+                            ("scale", torch.uint8),
+                        )
+                    )
+                )
+    else:
+        rng = torch.Generator().manual_seed(18)
+        for n, k in ((288, 512), (288, 512), (512, 288)):
+            tensors.append(
+                (
+                    torch.randint(
+                        -128, 128, (2, n, k // 2), dtype=torch.int8, generator=rng
+                    ),
+                    torch.randint(
+                        118, 123, (2, n, k // 32), dtype=torch.uint8, generator=rng
+                    ),
+                )
+            )
+    return tensors
+
+
+def _dequant(packed, scales):
+    positive = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
+    lut = torch.cat([positive, -positive])
+    codes = torch.stack((packed & 15, (packed >> 4) & 15), dim=-1)
+    values = lut[codes.long()].flatten(-2)
+    return values * torch.exp2(scales.float() - 127).repeat_interleave(32, dim=-1)
+
+
+def _activation(x):
+    scale = x.float().abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448
+    return (x.float() / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float() * scale
+
+
+@pytest.mark.parametrize("tokens", [8, 137])
+def test_routed_fp4(tokens):
+    from vllm_musa.kernels.w4afp8_moe import mxfp4_moe
+    from vllm_musa.model_executor.layers.quantization.mxfp4 import factor_fp4_scales
+
+    (w1, s1), (w3, s3), (w2, s2) = _weights()
+    w13, s13 = torch.cat([w1, w3], dim=1), torch.cat([s1, s3], dim=1)
+    x = torch.randn(tokens, w2.shape[1], generator=torch.Generator().manual_seed(19))
+    x = (0.25 * x).bfloat16()
+    # Experts 0 and 2 are local. Expert 1 belongs to a different EP rank.
+    ids = (torch.arange(tokens)[:, None] + torch.arange(2)) % 3
+    weights = torch.tensor([0.25, 0.75]).expand(tokens, 2)
+    expected = torch.zeros_like(x, dtype=torch.float32)
+    for local_id, global_id in enumerate((0, 2)):
+        selected, slot = torch.where(ids == global_id)
+        gateup = _activation(x[selected]) @ _dequant(w13[local_id], s13[local_id]).T
+        gate, up = gateup.bfloat16().float().chunk(2, dim=-1)
+        inter = torch.nn.functional.silu(gate.clamp(max=10)) * up.clamp(-10, 10)
+        down = _activation(inter.bfloat16()) @ _dequant(w2[local_id], s2[local_id]).T
+        expected[selected] += down.bfloat16().float() * weights[selected, slot, None]
+
+    actual = (
+        mxfp4_moe(
+            x.musa(),
+            w13.musa(),
+            w2.musa(),
+            *factor_fp4_scales(s13.musa()),
+            *factor_fp4_scales(s2.musa()),
+            weights.musa(),
+            ids.int().musa(),
+            torch.tensor([0, -1, 1], device="musa"),
+            swiglu_limit=10.0,
+        )
+        .float()
+        .cpu()
+    )
+    rel_l2 = (actual - expected).norm() / expected.norm()
+    print(f"tokens={tokens} relative_l2={rel_l2.item():.6f}")
+    assert torch.isfinite(actual).all()
+    assert rel_l2 < 0.02
+
+
+def test_lossless_row_scale_factoring():
+    from vllm_musa.model_executor.layers.quantization.mxfp4 import factor_fp4_scales
+
+    codes = torch.tensor([[110, 124], [100, 100]], dtype=torch.uint8)
+    residual, epilogue = factor_fp4_scales(codes.musa())
+    restored = torch.exp2(residual.float().cpu() - 127) * epilogue.cpu()[:, None]
+    torch.testing.assert_close(
+        restored, torch.exp2(codes.float() - 127), atol=0, rtol=0
+    )
+    for bad in ([109, 124], [254, 255]):
+        with pytest.raises(ValueError):
+            factor_fp4_scales(torch.tensor([bad], dtype=torch.uint8, device="musa"))
+
+
+def test_tp8_expert_partition_needs_no_padding():
+    from vllm_musa.model_executor.layers.quantization.mxfp4 import MusaMxfp4MoEMethod
+
+    # TP8 splits the official 2304-wide intermediate dimension into 288.
+    method = MusaMxfp4MoEMethod.__new__(MusaMxfp4MoEMethod)
+    assert method.maybe_roundup_sizes(5120, 288, torch.bfloat16, None) == (5120, 288)
+    with pytest.raises(ValueError, match="groups of 32"):
+        method.maybe_roundup_sizes(5120, 287, torch.bfloat16, None)

@@ -203,14 +203,17 @@ def test_mismatched_host_lengths_fail_before_graph_selection():
         dispatch.use_candidate_indexer([0], 32768, [1, 1])
 
 
-def test_contract_context_cutoff():
+@pytest.mark.parametrize("speculative_method", [None, "dspark"])
+def test_contract_context_cutoff(speculative_method):
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(
                 model_type="deepseek_v41", candidate_topk_blocks=2048
             )
         ),
-        speculative_config=None,
+        speculative_config=SimpleNamespace(method=speculative_method)
+        if speculative_method
+        else None,
         use_v2_model_runner=True,
         parallel_config=SimpleNamespace(use_ubatching=False, data_parallel_size=1),
     )
@@ -539,3 +542,33 @@ def test_musa_graph_replay_selects_current_threshold_bucket(dispatcher):
         source.add_(1)
         graphs[key].replay()
         assert output.item() == source.item() + int(key.use_sparse_indexer_candidates)
+
+
+def test_only_target_graph_manager_uses_context_cutoff(monkeypatch):
+    from vllm_musa.optimization_contract import policy
+
+    monkeypatch.setattr(
+        policy, "sparse_indexer_context_threshold", lambda config: 32768
+    )
+    namespace = {
+        "current_platform": SimpleNamespace(device_type="musa"),
+        "get_pp_group": lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+        "is_breakable_cudagraph_enabled": lambda: False,
+        "torch": SimpleNamespace(inference_mode=lambda: lambda fn: fn),
+    }
+    _load_nodes(
+        VLLM / "v1/worker/gpu/cudagraph_utils.py",
+        {"CudaGraphManager", "ModelCudaGraphManager"},
+        namespace,
+    )
+    base, target = namespace["CudaGraphManager"], namespace["ModelCudaGraphManager"]
+    monkeypatch.setattr(base, "_init_candidates", lambda self: None)
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=16),
+        compilation_config=SimpleNamespace(),
+        parallel_config=SimpleNamespace(tensor_parallel_size=8),
+    )
+    for manager_type, expected in ((base, 0), (target, 32768)):
+        manager = manager_type.__new__(manager_type)
+        base.__init__(manager, config, None, _GraphMode.NONE, 6)
+        assert manager.sparse_indexer_context_threshold == expected
