@@ -69,7 +69,7 @@ def _activation(x):
     return (x.float() / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float() * scale
 
 
-@pytest.mark.parametrize("tokens", [8, 137])
+@pytest.mark.parametrize("tokens", [8, 137, 2048])
 def test_routed_fp4(tokens):
     from vllm_musa.kernels.w4afp8_moe import mxfp4_moe
     from vllm_musa.model_executor.layers.quantization.mxfp4 import factor_fp4_scales
@@ -109,6 +109,49 @@ def test_routed_fp4(tokens):
     print(f"tokens={tokens} relative_l2={rel_l2.item():.6f}")
     assert torch.isfinite(actual).all()
     assert rel_l2 < 0.02
+
+
+@pytest.mark.parametrize("tokens", [137, 2048])
+def test_routed_fp4_all_remote_ep_rank_returns_zeros_and_trims_ragged_rows(
+    tokens, monkeypatch
+):
+    import mate.gemm
+
+    from vllm_musa.kernels.w4afp8_moe import mxfp4_moe
+    from vllm_musa.model_executor.layers.quantization.mxfp4 import factor_fp4_scales
+
+    (w1, s1), (w3, s3), (w2, s2) = _weights()
+    w13, s13 = torch.cat([w1, w3], dim=1), torch.cat([s1, s3], dim=1)
+    x = (
+        0.25
+        * torch.randn(tokens, w2.shape[1], generator=torch.Generator().manual_seed(23))
+    ).bfloat16()
+    # Route every token to remote global expert 1 (mapped to -1 on this rank).
+    ids = torch.ones((tokens, 2), dtype=torch.int32, device="musa")
+    weights = torch.full((tokens, 2), 0.5, device="musa")
+    expert_map = torch.tensor([0, -1, 1], dtype=torch.int32, device="musa")
+
+    recorded_rows = []
+    real_ragged = mate.gemm.ragged_moe_gemm_mixed_dtype
+
+    def wrapped_ragged(input_a, *args, **kwargs):
+        recorded_rows.append(int(input_a[0].shape[0]))
+        return real_ragged(input_a, *args, **kwargs)
+
+    monkeypatch.setattr(mate.gemm, "ragged_moe_gemm_mixed_dtype", wrapped_ragged)
+    actual = mxfp4_moe(
+        x.musa(),
+        w13.musa(),
+        w2.musa(),
+        *factor_fp4_scales(s13.musa()),
+        *factor_fp4_scales(s2.musa()),
+        weights,
+        ids,
+        expert_map,
+        swiglu_limit=10.0,
+    )
+    assert recorded_rows == [256, 256]
+    assert torch.equal(actual.cpu(), torch.zeros_like(x))
 
 
 def test_lossless_row_scale_factoring():

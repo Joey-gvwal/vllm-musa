@@ -13,10 +13,22 @@ from vllm.v1.worker.workspace import (
 from vllm_musa.kernels.w4afp8_policy import (
     _masked_capacity,
     _max_masked_routes,
+    _ragged_alignment,
     _use_group128,
 )
 
 logger = init_logger(__name__)
+_ATOMIC_FREE_ROUTE_THRESHOLD = 4096
+_ROUTE_SCAN_MAX_EXPERTS = 64
+_ROUTE_SCAN_BLOCK = 256
+
+
+def _is_stream_capturing(device: torch.device) -> bool:
+    if device.type == "musa" and hasattr(torch, "musa"):
+        return bool(torch.musa.is_current_stream_capturing())
+    if device.type == "cuda" and torch.cuda.is_available():
+        return bool(torch.cuda.is_current_stream_capturing())
+    return False
 
 
 @triton.jit
@@ -24,15 +36,115 @@ def _initialize_ragged_indices(
     indices_ptr,
     act_scales_ptr,
     inter_scales_ptr,
+    offsets_ptr,
+    EXPERTS: tl.constexpr,
     ROWS: tl.constexpr,
     ALIGNMENT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = rows < ROWS
-    tl.store(indices_ptr + rows, tl.where(rows % ALIGNMENT == 0, 0, -1), mask)
+    total_active = tl.load(offsets_ptr + EXPERTS)
+    tile_head = (rows % ALIGNMENT) == 0
+    is_guard = (total_active == 0) & (rows == 0)
+    index_val = tl.where(
+        tile_head & ((rows < total_active) | is_guard),
+        0,
+        -1,
+    )
+    tl.store(indices_ptr + rows, index_val, mask)
     tl.store(act_scales_ptr + rows, 1.0, mask)
     tl.store(inter_scales_ptr + rows, 1.0, mask)
+
+
+@triton.jit
+def _route_local_ranks(
+    topk_ids_ptr,
+    expert_map_ptr,
+    local_ids_ptr,
+    local_ranks_ptr,
+    block_counts_ptr,
+    ROUTES: tl.constexpr,
+    TOTAL_EXPERTS: tl.constexpr,
+    LOCAL_EXPERTS: tl.constexpr,
+    HAS_MAP: tl.constexpr,
+    CHUNKS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    expert = tl.program_id(0)
+    chunk = tl.program_id(1)
+    routes = chunk * BLOCK + tl.arange(0, BLOCK)
+    in_bounds = routes < ROUTES
+    global_ids = tl.load(topk_ids_ptr + routes, in_bounds, other=-1).to(tl.int32)
+    valid = in_bounds & (global_ids >= 0) & (global_ids < TOTAL_EXPERTS)
+    if HAS_MAP:
+        mapped = tl.load(expert_map_ptr + global_ids, valid, other=-1)
+    else:
+        mapped = global_ids
+    valid = valid & (mapped >= 0) & (mapped < LOCAL_EXPERTS)
+    local_ids = tl.where(valid, mapped, -1)
+    if expert == 0:
+        tl.store(local_ids_ptr + routes, local_ids, in_bounds)
+    matches = in_bounds & (local_ids == expert)
+    ranks = tl.cumsum(matches.to(tl.int32), 0) - 1
+    tl.store(local_ranks_ptr + routes, ranks, matches)
+    tl.store(
+        block_counts_ptr + expert * CHUNKS + chunk,
+        tl.sum(matches.to(tl.int32), 0),
+    )
+
+
+@triton.jit
+def _route_chunk_prefix(
+    block_counts_ptr,
+    block_prefix_ptr,
+    counts_ptr,
+    CHUNKS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    expert = tl.program_id(0)
+    offsets = tl.arange(0, BLOCK)
+    mask = offsets < CHUNKS
+    values = tl.load(block_counts_ptr + expert * CHUNKS + offsets, mask, other=0)
+    prefix = tl.cumsum(values, 0) - values
+    tl.store(block_prefix_ptr + expert * CHUNKS + offsets, prefix, mask)
+    tl.store(counts_ptr + expert, tl.sum(values, 0))
+
+
+@triton.jit
+def _route_expert_offsets(
+    counts_ptr,
+    offsets_ptr,
+    LOCAL_EXPERTS: tl.constexpr,
+    ALIGNMENT: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+):
+    eids = tl.arange(0, BLOCK_E)
+    c = tl.load(counts_ptr + eids, eids < LOCAL_EXPERTS, other=0)
+    aligned = ((c + ALIGNMENT - 1) // ALIGNMENT) * ALIGNMENT
+    inclusive = tl.cumsum(aligned, 0)
+    tl.store(offsets_ptr, 0)
+    tl.store(offsets_ptr + 1 + eids, inclusive, eids < LOCAL_EXPERTS)
+
+
+@triton.jit
+def _route_finalize_slots(
+    local_ids_ptr,
+    local_ranks_ptr,
+    block_prefix_ptr,
+    slots_ptr,
+    ROUTES: tl.constexpr,
+    CHUNKS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    chunk = tl.program_id(0)
+    routes = chunk * BLOCK + tl.arange(0, BLOCK)
+    in_bounds = routes < ROUTES
+    expert = tl.load(local_ids_ptr + routes, in_bounds, other=-1)
+    valid = in_bounds & (expert >= 0)
+    local_rank = tl.load(local_ranks_ptr + routes, valid, other=0)
+    prefix = tl.load(block_prefix_ptr + expert * CHUNKS + chunk, valid, other=0)
+    tl.store(slots_ptr + routes, tl.where(valid, prefix + local_rank, -1), in_bounds)
 
 
 @triton.jit
@@ -444,6 +556,7 @@ def _scratch_specs(
     capacity,
     *,
     fp4: bool = False,
+    alignment: int | None = None,
 ):
     gateup_group128 = _use_group128(capacity, hidden) and not fp4
     down_group128 = _use_group128(capacity, intermediate) and not fp4
@@ -451,7 +564,10 @@ def _scratch_specs(
     if capacity:
         rows = experts * capacity
     else:
-        alignment = 256 if fp4 else 128
+        if alignment is None:
+            alignment = _ragged_alignment(
+                tokens, experts, intermediate, hidden, topk, fp4=fp4
+            )
         upper = routes + min(experts, routes) * (alignment - 1)
         rows = triton.cdiv(upper, alignment) * alignment
     fp8 = torch.float8_e4m3fn
@@ -639,9 +755,13 @@ def w4afp8_moe(
     routes = tokens * topk
     expect_tokens = triton.cdiv(routes, experts)
     masked_capacity = _masked_capacity(routes, experts)
-    alignment = 256 if fp4 else 128
     masked = masked_capacity != 0
-    capacity = masked_capacity if masked else 128
+    alignment = (
+        128
+        if masked
+        else _ragged_alignment(tokens, experts, intermediate, hidden, topk, fp4=fp4)
+    )
+    capacity = masked_capacity if masked else alignment
     hidden_k_blocks = hidden // 128
     intermediate_k_blocks = intermediate // 128
     hidden_words = hidden // 4
@@ -667,6 +787,7 @@ def w4afp8_moe(
         intermediate,
         capacity if masked else 0,
         fp4=fp4,
+        alignment=alignment,
     )
     if not masked and manager is not None:
         allocated = manager.get_simultaneous(*specs)
@@ -693,23 +814,78 @@ def w4afp8_moe(
     down_group128 = intermediate_scales_storage.ndim == 3
     gateup_scale_k_blocks = hidden_k_blocks if gateup_group128 else 1
     down_scale_k_blocks = intermediate_k_blocks if down_group128 else 1
-    counts = torch.zeros(experts, dtype=torch.int32, device=device)
     total_experts = expert_map.numel() if expert_map is not None else experts
-    _assign_expert_rows[(triton.cdiv(routes, 256),)](
-        topk_ids,
-        expert_map if expert_map is not None else counts,
-        counts,
-        local_ids,
-        slots,
-        routes,
-        total_experts,
-        experts,
-        expert_map is not None,
-        256,
+    use_atomic_free_routing = (
+        not masked
+        and routes >= _ATOMIC_FREE_ROUTE_THRESHOLD
+        and experts <= _ROUTE_SCAN_MAX_EXPERTS
     )
+    if use_atomic_free_routing:
+        chunks = triton.cdiv(routes, _ROUTE_SCAN_BLOCK)
+        chunk_block = triton.next_power_of_2(chunks)
+        counts = torch.empty(experts, dtype=torch.int32, device=device)
+        offsets = torch.empty(experts + 1, dtype=torch.int32, device=device)
+        local_ranks = torch.empty(routes, dtype=torch.int32, device=device)
+        block_counts = torch.empty((experts, chunks), dtype=torch.int32, device=device)
+        block_prefix = torch.empty_like(block_counts)
+        _route_local_ranks[(experts, chunks)](
+            topk_ids,
+            expert_map if expert_map is not None else counts,
+            local_ids,
+            local_ranks,
+            block_counts,
+            routes,
+            total_experts,
+            experts,
+            expert_map is not None,
+            chunks,
+            _ROUTE_SCAN_BLOCK,
+            num_warps=4,
+        )
+        _route_chunk_prefix[(experts,)](
+            block_counts,
+            block_prefix,
+            counts,
+            chunks,
+            chunk_block,
+            num_warps=4 if chunk_block <= 1024 else 8,
+        )
+        _route_expert_offsets[(1,)](
+            counts,
+            offsets,
+            experts,
+            alignment,
+            max(16, triton.next_power_of_2(experts)),
+            num_warps=4,
+        )
+        _route_finalize_slots[(chunks,)](
+            local_ids,
+            local_ranks,
+            block_prefix,
+            slots,
+            routes,
+            chunks,
+            _ROUTE_SCAN_BLOCK,
+            num_warps=4,
+        )
+    else:
+        counts = torch.zeros(experts, dtype=torch.int32, device=device)
+        _assign_expert_rows[(triton.cdiv(routes, 256),)](
+            topk_ids,
+            expert_map if expert_map is not None else counts,
+            counts,
+            local_ids,
+            slots,
+            routes,
+            total_experts,
+            experts,
+            expert_map is not None,
+            256,
+        )
     fused_small_scatter = (
         masked and not gateup_group128 and tokens <= 8 and hidden <= 8192
     )
+    ragged_rows = rows
     if masked:
         offsets = counts
         indices = counts
@@ -760,21 +936,30 @@ def w4afp8_moe(
             else intermediate_scales_storage.view(experts, capacity, 1)
         )
     else:
-        offsets = torch.zeros(experts + 1, dtype=torch.int32, device=device)
+        if not use_atomic_free_routing:
+            offsets = torch.zeros(experts + 1, dtype=torch.int32, device=device)
+            torch.cumsum(
+                ((counts + alignment - 1) // alignment) * alignment,
+                dim=0,
+                dtype=torch.int32,
+                out=offsets[1:],
+            )
+        if (
+            expert_map is not None
+            and device.type == "musa"
+            and not _is_stream_capturing(device)
+        ):
+            ragged_rows = min(rows, max(alignment, int(offsets[experts])))
         indices = allocated[10]
-        _initialize_ragged_indices[(triton.cdiv(rows, 256),)](
+        _initialize_ragged_indices[(triton.cdiv(ragged_rows, 256),)](
             indices,
             activation_scales_storage,
             intermediate_scales_storage,
-            rows,
+            offsets,
+            experts,
+            ragged_rows,
             alignment,
             256,
-        )
-        torch.cumsum(
-            ((counts + alignment - 1) // alignment) * alignment,
-            dim=0,
-            dtype=torch.int32,
-            out=offsets[1:],
         )
         row_quant_block = min(8192, triton.next_power_of_2(hidden))
         _quantize_tokens_per_row[(tokens,)](
@@ -785,8 +970,8 @@ def w4afp8_moe(
             row_quant_block,
             num_warps=4 if row_quant_block <= 1024 else 8,
         )
-        activation_scales = activation_scales_storage.view(-1, 1)
-        intermediate_scales = intermediate_scales_storage.view(-1, 1)
+        activation_scales = activation_scales_storage[:ragged_rows].view(-1, 1)
+        intermediate_scales = intermediate_scales_storage[:ragged_rows].view(-1, 1)
 
     if not fused_small_scatter:
         scatter_block_words = min(2048, triton.next_power_of_2(hidden_words))
@@ -846,10 +1031,10 @@ def w4afp8_moe(
             )
         else:
             mate.gemm.ragged_moe_gemm_mixed_dtype(
-                (activation, scales),
+                (activation[:ragged_rows], scales),
                 (weight, b_scales),
-                indices,
-                output,
+                indices[:ragged_rows],
+                output[:ragged_rows],
                 alignment_m=alignment,
                 mixed_dtype=mixed_dtype,
                 backend="mubin",
