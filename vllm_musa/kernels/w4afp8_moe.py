@@ -501,8 +501,6 @@ def _masked_workspace(
         max_routes = _max_masked_routes(experts)
         max_tokens = triton.cdiv(max_routes, topk)
         capacity = _masked_capacity(max_routes, experts)
-        if fp4:
-            capacity = triton.cdiv(capacity, 256) * 256
         specs = _scratch_specs(
             max_tokens,
             topk,
@@ -641,8 +639,6 @@ def w4afp8_moe(
     routes = tokens * topk
     expect_tokens = triton.cdiv(routes, experts)
     masked_capacity = _masked_capacity(routes, experts)
-    if fp4 and masked_capacity:
-        masked_capacity = triton.cdiv(masked_capacity, 256) * 256
     alignment = 256 if fp4 else 128
     masked = masked_capacity != 0
     capacity = masked_capacity if masked else 128

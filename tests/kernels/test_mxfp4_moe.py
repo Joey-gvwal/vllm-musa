@@ -133,3 +133,20 @@ def test_tp8_expert_partition_needs_no_padding():
     assert method.maybe_roundup_sizes(5120, 288, torch.bfloat16, None) == (5120, 288)
     with pytest.raises(ValueError, match="groups of 32"):
         method.maybe_roundup_sizes(5120, 287, torch.bfloat16, None)
+
+
+def test_mxfp4_masked_workspace_uses_tight_policy_capacity():
+    from vllm.v1.worker.workspace import WorkspaceManager
+
+    from vllm_musa.kernels import w4afp8_moe as kernel
+    from vllm_musa.kernels.w4afp8_policy import _masked_capacity, _max_masked_routes
+
+    device = torch.device("musa")
+    manager = WorkspaceManager(device)
+    views = kernel._masked_workspace(
+        manager, device, experts=48, topk=6, hidden=512, intermediate=256, fp4=True
+    )
+    expected_capacity = _masked_capacity(_max_masked_routes(48), 48)
+    assert expected_capacity == 384
+    assert views[4].numel() == 48 * expected_capacity
+    assert views[5].numel() == 48 * expected_capacity * 512

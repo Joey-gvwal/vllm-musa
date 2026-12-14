@@ -12,6 +12,7 @@ from .types import (
 )
 
 _DEEPSEEK_V41_ARCHITECTURES = ("DeepseekV41ForCausalLM",)
+_DEEPSEEK_V41_MODEL_TYPES = frozenset({"deepseek_v41", "deepseek_v41_text"})
 _DEEPSEEK_V41_QUANTIZATION = frozenset({"fp8", "deepseek_v4_fp8"})
 _DEEPSEEK_V41_W4AFP8_QUANTIZATION = "w4afp8"
 
@@ -20,8 +21,8 @@ def _claims(model: ModelSignature) -> bool:
     architectures = model.outer_architectures or model.architectures
     return (
         "DeepseekV41ForCausalLM" in architectures
-        or model.model_type == "deepseek_v41"
-        or model.outer_model_type == "deepseek_v41"
+        or model.model_type in _DEEPSEEK_V41_MODEL_TYPES
+        or model.outer_model_type in _DEEPSEEK_V41_MODEL_TYPES
     )
 
 
@@ -29,8 +30,8 @@ def _has_complete_identity(model: ModelSignature) -> bool:
     architectures = model.outer_architectures or model.architectures
     return (
         architectures == _DEEPSEEK_V41_ARCHITECTURES
-        and model.model_type == "deepseek_v41"
-        and model.outer_model_type == "deepseek_v41"
+        and model.model_type in _DEEPSEEK_V41_MODEL_TYPES
+        and model.outer_model_type in _DEEPSEEK_V41_MODEL_TYPES
     )
 
 
@@ -133,6 +134,11 @@ def resolve_deepseek_v41_contract(
         and model.expert_dtype == "fp4"
     )
 
+    if flash_fp8 or w4afp8 or mxfp4:
+        supported.add(OptimizationFeature.SPARSE_INDEXER_PREFILL_SCHEDULE)
+        if execution.decode_context_parallel_size == 1 and not execution.enable_dbo:
+            preferred.add(OptimizationFeature.SPARSE_INDEXER_PREFILL_SCHEDULE)
+
     if flash_fp8:
         # The folded shared expert rides the small-M FP8 MoE kernel after the
         # native expert block is refined to the 32x32 TP8 shard shape. DSpark
@@ -181,7 +187,9 @@ def resolve_deepseek_v41_contract(
         and not execution.enable_expert_parallel
     ):
         profile = f"deepseek_v4.1.tp{tp}_pcp{pcp}_flash{suffix}"
-    elif (mxfp4 or w4afp8) and preferred:
+    elif (mxfp4 or w4afp8) and (
+        OptimizationFeature.DEEPSEEK_V41_DENSE_FP8_BLOCK128 in preferred
+    ):
         experts = "mxfp4" if mxfp4 else "w4afp8"
         layout = f"tp{tp}" if pcp == 1 else f"tp{tp}_pcp{pcp}"
         ep = "_ep8" if execution.enable_expert_parallel else ""

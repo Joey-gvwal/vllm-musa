@@ -153,7 +153,7 @@ def deepseek_v41_indexer_context_threshold(vllm_config: Any) -> int:
     config = vllm_config.model_config.hf_text_config
     spec = vllm_config.speculative_config
     if (
-        getattr(config, "model_type", None) != "deepseek_v41"
+        getattr(config, "model_type", None) not in ("deepseek_v41", "deepseek_v41_text")
         or getattr(config, "candidate_topk_blocks", 0) <= 0
         or (spec is not None and getattr(spec, "method", None) != "dspark")
         or not vllm_config.use_v2_model_runner

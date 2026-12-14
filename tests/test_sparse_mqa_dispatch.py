@@ -203,12 +203,13 @@ def test_mismatched_host_lengths_fail_before_graph_selection():
         dispatch.use_candidate_indexer([0], 32768, [1, 1])
 
 
+@pytest.mark.parametrize("model_type", ["deepseek_v41", "deepseek_v41_text"])
 @pytest.mark.parametrize("speculative_method", [None, "dspark"])
-def test_contract_context_cutoff(speculative_method):
+def test_contract_context_cutoff(model_type, speculative_method):
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(
-                model_type="deepseek_v41", candidate_topk_blocks=2048
+                model_type=model_type, candidate_topk_blocks=2048
             )
         ),
         speculative_config=SimpleNamespace(method=speculative_method)
